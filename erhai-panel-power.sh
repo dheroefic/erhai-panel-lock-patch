@@ -245,6 +245,31 @@ ss_lock() {   # lock the session; wake must not call SetActive false without thi
             --method org.gnome.ScreenSaver.Lock 2>&1
     fi
 }
+wait_unlocked() {
+    # SetActive false returns before logind clears LockedHint.  If wake asks
+    # ss_lock() in that window, the skip sees already-locked, then the unlock
+    # finishes and the panel lights onto the unlocked desktop.
+    local i=0
+    power_lock_enabled || return 0
+    while session_locked && [ "$i" -lt 50 ]; do
+        sleep 0.05
+        i=$((i+1))
+    done
+}
+ss_relock_after_deactivate() {
+    wait_unlocked
+    if session_locked; then
+        # SetActive false did not clear the lock, so keep it.
+        printf 'already-locked'
+        return 0
+    fi
+    ss_lock
+    # WACK's unlock finish can still complete after the first Lock().
+    sleep 0.35
+    if ! session_locked; then
+        ss_lock
+    fi
+}
 external_up() { [ "$(cat "$DP_STATUS" 2>/dev/null)" = connected ] && return 0 || return 1; }
 # The Adreno must NEVER be runtime-parked while an external display is driven
 # (owner 2026-10-22: *"Make sure that GPU is NOT parked when external monitor is
@@ -370,10 +395,11 @@ do_on() {
         return 0
     fi
     say "on: SetActive false -> $(ss_active false)"
-    # SetActive false restores the CRTC and also unlocks.  Re-lock while the
-    # lamp is still dark so the wake press lights onto the lock screen.
+    # SetActive false restores the CRTC and also unlocks.  Wait until that
+    # unlock has actually cleared LockedHint, then re-lock while the lamp is
+    # still dark so the wake press lights onto the lock screen.
     if [ "${was:-}" = power ]; then
-        say "on: Lock -> $(ss_lock)"
+        say "on: Lock -> $(ss_relock_after_deactivate)"
     fi
     # No fixed settle: the DSI rail is down while the panel is dark, so lighting
     # the lamp before the CRTC is back shows nothing — the s2idle harness restores
@@ -433,10 +459,11 @@ reassert() {
         fi
         sleep "$(awk -v m="$RESYNC_GAP_MS" 'BEGIN { printf "%.3f", m / 1000 }')"
         say "reassert: SetActive true -> $(ss_active true)"
-        # --cycle used SetActive false, which unlocks.  Put the power-button
-        # lock back if that blank is still ours.
+        # --cycle used SetActive false, which unlocks.  Wait for that unlock
+        # to finish, then put the power-button lock back if that blank is
+        # still ours.
         if [ "$(state_owner)" = power ]; then
-            say "reassert: Lock -> $(ss_lock)"
+            say "reassert: Lock -> $(ss_relock_after_deactivate)"
         fi
     else
         say "reassert: the session woke up behind the blank -> re-blanking (bl=$was)"

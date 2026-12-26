@@ -29,6 +29,7 @@ This repository is a **patch** of that panel script. It keeps the original blank
 - Keep that lock across wake
 - Skip `Lock()` when `LockedHint` is already `yes`
 - On the internal-panel path, lock before `SetActive true`, and re-lock while the lamp is still dark after `SetActive false`
+- After `SetActive false`, wait until `LockedHint` actually clears and stays clear before calling `Lock()` again. `SetActive false` returns before the unlock finishes; skipping `Lock()` in that window left wake on the unlocked desktop. A late WACK unlock finish can also clear a lock that was just restored, so wake re-locks if that happens
 - Wait at most 3 s for `Lock()`, never the old 10 s stall
 
 ## Repository layout
