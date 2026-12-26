@@ -29,8 +29,10 @@ This repository is a **patch** of that panel script. It keeps the original blank
 - Keep that lock across wake
 - Skip `Lock()` when `LockedHint` is already `yes`
 - On the internal-panel path, lock before `SetActive true`, and re-lock while the lamp is still dark after `SetActive false`
-- After `SetActive false`, wait until `LockedHint` actually clears and stays clear before calling `Lock()` again. `SetActive false` returns before the unlock finishes; skipping `Lock()` in that window left wake on the unlocked desktop. A late WACK unlock finish can also clear a lock that was just restored, so wake re-locks if that happens
+- After `SetActive false`, wait until `LockedHint` actually clears and stays clear before calling `Lock()` again. `SetActive false` returns before the unlock finishes; skipping `Lock()` in that window left wake on the unlocked desktop. A late GNOME unlock finish can also clear a lock that was just restored, so wake re-locks if that happens
 - Wait at most 3 s for `Lock()`, never the old 10 s stall
+- After wake `Lock()`, GNOME emits `ActiveChanged(true)` and gsd-power blanks DSI while the backlight stays lit. Wake then unblanks that lock screen without unlocking, so the panel stays on the lock screen
+- If DSI is still down, or `/run/erhai-panel.wake` is set, the next press wakes the lock screen instead of blanking the half-on panel
 
 ## Repository layout
 

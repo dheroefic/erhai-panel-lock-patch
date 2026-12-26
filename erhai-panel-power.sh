@@ -6,7 +6,9 @@
 #   erhai-panel-power.sh off      real panel teardown (with GPU parked first)
 #                                 and lock the session when POWER_BUTTON_LOCK=1
 #   erhai-panel-power.sh on       restore display + re-pin GPU, then keep the
-#                                 lock screen if this blank was a power press
+#                                 lock screen if this blank was a power press.
+#                                 After Lock(), GNOME/gsd-power can blank DSI
+#                                 again; wake unblanks that lock screen.
 #   erhai-panel-power.sh reassert [--cycle]   put a blank that something ELSE
 #                                 undid (kernel re-enabled the panel / the session
 #                                 woke up) back where the power button left it
@@ -87,7 +89,12 @@ PIN_ONCE_STATE=${ERHAI_GPU_PIN_ONCE_STATE:-/run/erhai-gpu-pin-once.state}
 TOGGLE=${ERHAI_TOGGLE:-/usr/local/sbin/erhai-display-toggle.sh}
 STATE=${ERHAI_PANEL_STATE:-/run/erhai-panel.state}
 DP_STATUS=${ERHAI_DP_STATUS:-/sys/class/drm/card1-DP-1/status}
+DSI_ENABLED=${ERHAI_DSI_ENABLED:-/sys/class/drm/card1-DSI-1/enabled}
 BL=${ERHAI_BL:-/sys/class/backlight/ktz8868-backlight}
+# After a power-button wake, GNOME Lock() makes gsd-power blank DSI while the
+# lamp stays lit and the blank marker is already gone.  This file means the
+# next press must wake the lock screen, not blank that half-on panel.
+WAKE_MARK=${ERHAI_PANEL_WAKE:-/run/erhai-panel.wake}
 # --- the desktop session user the compositor call must run as ---------------
 # NEVER a baked-in name (the "session username hardcoded" bug, reported against
 # 2.21): this package
@@ -150,6 +157,9 @@ state_set() {     # $1 = owner: claim the blank
 state_clear() { rm -f "$STATE"; }
 state_is_blanked() { [ -e "$STATE" ]; }
 blank_is_dark() { [ "$(cat "$BL/actual_brightness" 2>/dev/null)" = 0 ]; }
+wake_mark_set() { printf 'gsd-blank %s\n' "$(date +%s)" > "$WAKE_MARK" 2>/dev/null; }
+wake_mark_clear() { rm -f "$WAKE_MARK"; }
+wake_mark_set_p() { [ -e "$WAKE_MARK" ]; }
 GENPD=/sys/kernel/debug/pm_genpd/pm_genpd_summary
 
 # Ahead of everything else: a few hundred ms of work that must not queue behind
@@ -180,7 +190,9 @@ say() {
 }
 snap() {
     local bl gpu_c gpu_r name state gdsc='' rest blf
+    local dsi=''
     [ -r "$BL/actual_brightness" ] && bl=$(<"$BL/actual_brightness")
+    [ -r "$DSI_ENABLED" ] && dsi=$(<"$DSI_ENABLED")
     [ -r "$GPU/control" ] && gpu_c=$(<"$GPU/control")
     [ -r "$GPU/runtime_status" ] && gpu_r=$(<"$GPU/runtime_status")
     if [ -r "$GENPD" ]; then
@@ -190,7 +202,7 @@ snap() {
             esac
         done < "$GENPD"
     fi
-    printf 'bl=%s gpu=%s/%s gdsc[%s]\n' "$bl" "$gpu_c" "$gpu_r" "$gdsc"
+    printf 'bl=%s dsi=%s gpu=%s/%s gdsc[%s]\n' "$bl" "$dsi" "$gpu_c" "$gpu_r" "$gdsc"
 }
 ss_active() {   # gnome-shell ScreenSaver DPMS via the real session bus
     local val="$1"
@@ -271,6 +283,169 @@ ss_relock_after_deactivate() {
     fi
 }
 external_up() { [ "$(cat "$DP_STATUS" 2>/dev/null)" = connected ] && return 0 || return 1; }
+pipeline_down() {
+    # DSI "enabled" is the compositor CRTC state.  After GNOME Lock(), gsd-power
+    # can power DSI down while ktz8868 still reads the last lit brightness.
+    [ -r "$DSI_ENABLED" ] || return 1
+    [ "$(cat "$DSI_ENABLED" 2>/dev/null)" = enabled ] && return 1
+    return 0
+}
+wait_pipeline_up() {
+    local i=0
+    while [ "$i" -lt 40 ]; do
+        pipeline_down || return 0
+        sleep 0.05
+        i=$((i+1))
+    done
+    return 1
+}
+wait_pipeline_down() {
+    local i=0 ticks=${1:-16}
+    while [ "$i" -lt "$ticks" ]; do
+        pipeline_down && return 0
+        sleep 0.05
+        i=$((i+1))
+    done
+    return 1
+}
+session_gdbus() {
+    [ -S "$RT/bus" ] || return 1
+    if command -v setpriv >/dev/null 2>&1; then
+        setpriv --reuid="$UID_N" --regid="$GID_N" --init-groups \
+            env XDG_RUNTIME_DIR="$RT" DBUS_SESSION_BUS_ADDRESS="unix:path=$RT/bus" \
+            timeout 5 gdbus call --session "$@" 2>&1
+    else
+        runuser -u "$USER_NAME" -- env XDG_RUNTIME_DIR="$RT" \
+            DBUS_SESSION_BUS_ADDRESS="unix:path=$RT/bus" timeout 5 gdbus call --session \
+            "$@" 2>&1
+    fi
+}
+ss_powersave_on() {
+    # Mutter PowerSaveMode 0 is "on".  gsd-power may have set it off when the
+    # lock screen became active.
+    session_gdbus --dest org.gnome.Mutter.DisplayConfig \
+        --object-path /org/gnome/Mutter/DisplayConfig \
+        --method org.freedesktop.DBus.Properties.Set \
+        org.gnome.Mutter.DisplayConfig PowerSaveMode "<int32 0>"
+}
+inject_shift() {
+    # GNOME ScreenSaver has no SimulateUserActivity, and IdleMonitor.ResetIdletime
+    # is debug-only.  A Shift tap is enough for the lock screen to emit
+    # WakeUpScreen, which makes gsd-power restore DSI without unlocking.
+    command -v python3 >/dev/null 2>&1 || { printf 'python3 missing'; return 1; }
+    python3 - <<'PY'
+import fcntl, glob, os, struct, time
+UI_SET_EVBIT, UI_SET_KEYBIT = 0x40045564, 0x40045565
+UI_DEV_CREATE, UI_DEV_DESTROY, UI_DEV_SETUP = 0x5501, 0x5502, 0x405C5503
+EV_KEY, EV_SYN, SYN_REPORT, KEY_LEFTSHIFT, BUS_USB = 1, 0, 0, 42, 3
+fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+try:
+    fcntl.ioctl(fd, UI_SET_EVBIT, EV_KEY)
+    fcntl.ioctl(fd, UI_SET_KEYBIT, KEY_LEFTSHIFT)
+    setup = struct.pack("HHHH80sI", BUS_USB, 0x18D1, 0x0001, 1, b"erhai-lock-wake", 0)
+    fcntl.ioctl(fd, UI_DEV_SETUP, setup)
+    fcntl.ioctl(fd, UI_DEV_CREATE)
+    for _ in range(50):
+        found = False
+        for path in glob.glob("/sys/class/input/event*/device/name"):
+            try:
+                if open(path).read().strip() == "erhai-lock-wake":
+                    found = True
+                    break
+            except OSError:
+                pass
+        if found:
+            break
+        time.sleep(0.02)
+    time.sleep(0.12)
+    def emit(etype, code, value):
+        os.write(fd, struct.pack("llHHi", 0, 0, etype, code, value))
+    emit(EV_KEY, KEY_LEFTSHIFT, 1)
+    emit(EV_SYN, SYN_REPORT, 0)
+    emit(EV_KEY, KEY_LEFTSHIFT, 0)
+    emit(EV_SYN, SYN_REPORT, 0)
+    time.sleep(0.05)
+finally:
+    try:
+        fcntl.ioctl(fd, UI_DEV_DESTROY)
+    except OSError:
+        pass
+    os.close(fd)
+print("shift")
+PY
+}
+wake_lock_screen() {
+    say "wake-lock: PowerSaveMode 0 -> $(ss_powersave_on)"
+    say "wake-lock: Shift tap -> $(inject_shift)"
+}
+keep_lock_screen_visible() {
+    # Lock() returns when the lock screen is shown.  GNOME then emits
+    # ActiveChanged(true) and gsd-power blanks the panel.  Unblank that lock
+    # screen here so wake does not end dark with a lit backlight.
+    power_lock_enabled || return 0
+    external_up && return 0
+    session_locked || return 0
+    say "on: Shift tap after Lock -> $(inject_shift)"
+    if wait_pipeline_down 16; then
+        say "on: GNOME blanked DSI after Lock $(snap)"
+        wake_mark_set
+        wake_lock_screen
+        wait_pipeline_up || true
+        if pipeline_down; then
+            say "on: DSI still down -> wake retry"
+            wake_lock_screen
+            wait_pipeline_up || true
+        fi
+    fi
+    if ! session_locked; then
+        say "on: Lock -> $(ss_lock)"
+    fi
+    if pipeline_down; then
+        wake_mark_set
+        say "on: lock screen still dark $(snap)"
+    else
+        wake_mark_clear
+        say "on: lock screen visible $(snap)"
+    fi
+}
+wake_after_gsd_blank() {
+    say "toggle: wake lock screen $(snap)"
+    if ! pipeline_down && [ "$(cat "$BL/actual_brightness" 2>/dev/null)" != 0 ]; then
+        # GNOME may already have brought DSI back on this same power press.
+        if session_locked || ! power_lock_enabled; then
+            wake_mark_clear
+            say "toggle: lock screen already visible $(snap)"
+            return 0
+        fi
+    fi
+    wake_mark_set
+    if [ "$(cat "$BL/actual_brightness" 2>/dev/null)" = 0 ]; then
+        "$TOGGLE" on
+    fi
+    pin_gpu
+    if session_locked; then
+        wake_lock_screen
+        wait_pipeline_up || true
+        if pipeline_down; then
+            wake_lock_screen
+            wait_pipeline_up || true
+        fi
+    elif pipeline_down && ! external_up; then
+        say "toggle: SetActive false -> $(ss_active false)"
+        wait_pipeline_up || true
+    fi
+    if power_lock_enabled && ! session_locked; then
+        say "toggle: Lock -> $(ss_lock)"
+        keep_lock_screen_visible
+    fi
+    if pipeline_down; then
+        wake_mark_set
+        say "toggle: lock screen still dark $(snap)"
+    else
+        wake_mark_clear
+        say "toggle: lock screen visible $(snap)"
+    fi
+}
 # The Adreno must NEVER be runtime-parked while an external display is driven
 # (owner 2026-10-22: *"Make sure that GPU is NOT parked when external monitor is
 # connected!"*).  This pad pins it always-active on purpose (erhai-gpu-pin.sh, the
@@ -333,6 +508,7 @@ park_gpu() {    # unpin + wait for a FRESH runtime park (best-effort, BOUNDED)
 }
 
 do_off() {
+    wake_mark_clear
     if state_is_blanked; then
         if blank_is_dark; then
             say "off: already blanked (state: $(state_owner))"
@@ -410,6 +586,9 @@ do_on() {
     fi
     "$TOGGLE" on
     pin_gpu
+    if [ "${was:-}" = power ]; then
+        keep_lock_screen_visible
+    fi
     say "on: done $(snap)"
 }
 
@@ -486,7 +665,24 @@ reassert() {
 case "$ACTION" in
     off)      do_off ;;
     on)       do_on ;;
+    wake)
+        if [ -e "$STATE" ]; then
+            do_on
+        else
+            wake_after_gsd_blank
+        fi
+        ;;
     reassert) reassert "${2:-}" ;;
-    toggle)   if [ -e "$STATE" ]; then do_on; else do_off; fi ;;
-    *) say "unknown action '$ACTION' (use on|off|toggle|reassert)"; exit 2 ;;
+    toggle)
+        if [ -e "$STATE" ]; then
+            do_on
+        elif wake_mark_set_p || { ! external_up && pipeline_down; }; then
+            # GNOME blanked DSI after the wake Lock(), or the lamp is lit over a
+            # dead CRTC.  A normal toggle would blank that half-on panel again.
+            wake_after_gsd_blank
+        else
+            do_off
+        fi
+        ;;
+    *) say "unknown action '$ACTION' (use on|off|toggle|wake|reassert)"; exit 2 ;;
 esac
