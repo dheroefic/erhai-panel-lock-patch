@@ -33,6 +33,7 @@ This repository is a **patch** of that panel script. It keeps the original blank
 - Wait at most 3 s for `Lock()`, never the old 10 s stall
 - After wake `Lock()`, GNOME emits `ActiveChanged(true)` and gsd-power blanks DSI while the backlight stays lit. Wake then unblanks that lock screen without unlocking, so the panel stays on the lock screen
 - If DSI is still down, or `/run/erhai-panel.wake` is set, the next press wakes the lock screen instead of blanking the half-on panel
+- If a USB-C DP display is connected, skip session `Lock()`. The original DP fallback only blanks the internal panel lamp and leaves the external screen unlocked and rendering. Locking the session would lock that second screen too
 
 ## Repository layout
 
@@ -67,7 +68,7 @@ Optional setting in `/etc/erhai/display.conf`:
 
 | Key | Default | Description |
 | --- | --- | --- |
-| `POWER_BUTTON_LOCK` | `1` | `1` locks on a power-button blank and keeps the lock screen on wake. `0` restores the old unlocked toggle. |
+| `POWER_BUTTON_LOCK` | `1` | `1` locks on a power-button blank and keeps the lock screen on wake. `0` restores the old unlocked toggle. With a USB-C DP display connected, lock is skipped so the external screen stays unlocked. |
 
 You can also override it for one run with `ERHAI_POWER_BUTTON_LOCK=0`.
 

@@ -27,6 +27,8 @@
 #   toggle (erhai-display-toggle.sh). A real blank would take the DP output
 #   down too, but the whole point of the external case is that the app keeps
 #   rendering — so leave the pipeline fully up and just blank the panel lamp.
+#   Session Lock() is also skipped there: GNOME lock is session-wide, so it
+#   would lock the USB-C DP display as well. That was the pre-patch DP behavior.
 #
 # LATENCY (2026-10-22, owner: *"the display off/on task needs high priority —
 # currently it can take several seconds before the screen turns off when a
@@ -233,11 +235,18 @@ session_locked() {
     hint=$(loginctl show-session "$sid" -p LockedHint --value 2>/dev/null) || return 1
     [ "$hint" = yes ]
 }
+external_up() { [ "$(cat "$DP_STATUS" 2>/dev/null)" = connected ] && return 0 || return 1; }
 ss_lock() {   # lock the session; wake must not call SetActive false without this
     # GNOME ScreenSaver.SetActive false calls screenShield.deactivate(), which
     # clears the lock.  A power-button blank therefore has to Lock() on the way
     # down.  A second Lock() while already locked never returns, so skip it.
+    # DP-1 connected: do not Lock().  GNOME lock covers every monitor, and the
+    # original DP fallback kept the external display unlocked and rendering.
     power_lock_enabled || { printf 'skipped (POWER_BUTTON_LOCK=0)'; return 0; }
+    if external_up; then
+        printf 'skipped (DP-1 connected)'
+        return 0
+    fi
     if [ -n "${ERHAI_SS_STUB:-}" ]; then "$ERHAI_SS_STUB" lock; return $?; fi
     if session_locked; then
         printf 'already-locked'
@@ -276,13 +285,12 @@ ss_relock_after_deactivate() {
         return 0
     fi
     ss_lock
-    # WACK's unlock finish can still complete after the first Lock().
+    # GNOME unlock finish can still complete after the first Lock().
     sleep 0.35
     if ! session_locked; then
         ss_lock
     fi
 }
-external_up() { [ "$(cat "$DP_STATUS" 2>/dev/null)" = connected ] && return 0 || return 1; }
 pipeline_down() {
     # DSI "enabled" is the compositor CRTC state.  After GNOME Lock(), gsd-power
     # can power DSI down while ktz8868 still reads the last lit brightness.
