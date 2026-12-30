@@ -73,6 +73,35 @@
 
 set -u
 ACTION=${1:-toggle}
+# During logind's delay-inhibitor window, the power watcher is still running.
+# It must not toggle or reassert the panel while GNOME is preparing to sleep,
+# nor while the separate post-suspend display-restore unit owns the display.
+# Keep explicit on/off available to existing folio/recovery callers.  Only
+# positive busy responses suppress an action; a missing bus must not disable
+# the power button indefinitely.  Bound both queries on this hot path.
+suspend_transition_busy() {
+    local preparing states state
+    preparing=$(busctl --system --timeout=500ms get-property \
+        org.freedesktop.login1 /org/freedesktop/login1 \
+        org.freedesktop.login1.Manager PreparingForSleep 2>/dev/null) || preparing=''
+    [ "$preparing" = 'b true' ] && return 0
+    states=$(timeout 0.5s systemctl show --property=ActiveState --value \
+        systemd-suspend.service erhai-suspend-resume-restore.service 2>/dev/null) || true
+    while IFS= read -r state; do
+        case "$state" in
+            activating|active|deactivating|reloading|refreshing) return 0 ;;
+        esac
+    done <<<"$states"
+    return 1
+}
+case "$ACTION" in
+    toggle|reassert|wake)
+        if suspend_transition_busy; then
+            printf 'panel-power: skipped %s during suspend/resume transition\n' "$ACTION"
+            exit 0
+        fi
+        ;;
+esac
 PARK_WAIT=${PARK_WAIT:-1.5}         # best-effort fresh-park budget before teardown
 ON_SETTLE_MS=${ON_SETTLE_MS:-0}     # settle between SetActive false and the lamp
 RESYNC_GAP_MS=${RESYNC_GAP_MS:-200} # `reassert --cycle`: compositor round-trip gap

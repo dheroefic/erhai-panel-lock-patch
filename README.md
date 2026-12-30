@@ -34,6 +34,7 @@ This repository is a **patch** of that panel script. It keeps the original blank
 - After wake `Lock()`, GNOME emits `ActiveChanged(true)` and gsd-power blanks DSI while the backlight stays lit. Wake then unblanks that lock screen without unlocking, so the panel stays on the lock screen
 - If DSI is still down, or `/run/erhai-panel.wake` is set, the next press wakes the lock screen instead of blanking the half-on panel
 - If a USB-C DP display is connected, skip session `Lock()`. The original DP fallback only blanks the internal panel lamp and leaves the external screen unlocked and rendering. Locking the session would lock that second screen too
+- Suppress `toggle`, `wake` and `reassert` while logind is preparing to sleep or the suspend/display-restore units are active, so power presses and compositor reasserts cannot race those transitions. Explicit `on`/`off` remain available to folio/recovery callers. No changes to the suspend script, power watcher, kernel or boot images.
 
 ## Repository layout
 
